@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Simple PvP Arena</title>
+  <style>
+    html, body { margin: 0; height: 100%; background:#0b0f14; color:#e6eef7; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial; }
+    canvas { display:block; margin:0 auto; background:#0f1722; }
+    .hud {
+      position: fixed; left: 0; right: 0; top: 0;
+      display: flex; gap: 12px; justify-content: center; align-items: center;
+      padding: 10px 12px; pointer-events: none;
+    }
+    .panel {
+      width: min(520px, 46vw);
+      background: rgba(10,14,20,.65);
+      border: 1px solid rgba(255,255,255,.08);
+      border-radius: 10px;
+      padding: 10px 12px;
+      box-shadow: 0 10px 30px rgba(0,0,0,.35);
+    }
+    .row { display:flex; justify-content: space-between; align-items:center; gap: 10px; font-size: 13px; opacity:.92; }
+    .bar {
+      margin-top: 8px; height: 12px; border-radius: 999px;
+      background: rgba(255,255,255,.08); overflow:hidden;
+    }
+    .fill { height: 100%; width: 100%; }
+    .tip {
+      position: fixed; bottom: 10px; left: 0; right: 0;
+      text-align: center; font-size: 12px; opacity:.75;
+    }
+  </style>
+</head>
+<body>
+  <div class="hud">
+    <div class="panel" id="p1Panel">
+      <div class="row"><strong>Player 1 (Blue)</strong><span id="p1HPText">HP 100</span></div>
+      <div class="bar"><div class="fill" id="p1Fill" style="background:#4aa3ff"></div></div>
+      <div class="row" style="margin-top:8px; opacity:.8"><span>Move: WASD</span><span>Shoot: F</span></div>
+    </div>
+    <div class="panel" id="p2Panel">
+      <div class="row"><strong>Player 2 (Red)</strong><span id="p2HPText">HP 100</span></div>
+      <div class="bar"><div class="fill" id="p2Fill" style="background:#ff4a6a"></div></div>
+      <div class="row" style="margin-top:8px; opacity:.8"><span>Move: Arrows</span><span>Shoot: / or Enter</span></div>
+    </div>
+  </div>
+
+  <canvas id="c" width="960" height="540"></canvas>
+  <div class="tip">Goal: reduce opponent to 0 HP. Press <b>R</b> to restart.</div>
+
+<script>
+(() => {
+  const canvas = document.getElementById("c");
+  const ctx = canvas.getContext("2d");
+
+  // ---------- Utility ----------
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const len = (x, y) => Math.hypot(x, y);
+  const norm = (x, y) => {
+    const l = Math.hypot(x, y) || 1;
+    return [x / l, y / l];
+  };
+
+  // ---------- Input ----------
+  const keys = new Set();
+  addEventListener("keydown", (e) => {
+    keys.add(e.key);
+    // prevent scrolling with arrows/space in some browsers
+    if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].includes(e.key)) e.preventDefault();
+  }, { passive:false });
+  addEventListener("keyup", (e) => keys.delete(e.key));
+
+  // ---------- Game Constants ----------
+  const W = canvas.width, H = canvas.height;
+  const arenaPad = 24;
+
+  const playerRadius = 16;
+  const playerSpeed = 220;            // px/s
+  const bulletSpeed = 520;            // px/s
+  const bulletRadius = 5;
+  const bulletDamage = 10;
+  const fireCooldown = 0.22;          // seconds
+  const maxHP = 100;
+
+  // Obstacles: simple rectangles
+  const obstacles = [
+    { x: W*0.5 - 70, y: H*0.5 - 18, w: 140, h: 36 },
+    { x: W*0.25 - 40, y: H*0.28 - 40, w: 80, h: 80 },
+    { x: W*0.75 - 40, y: H*0.72 - 40, w: 80, h: 80 },
+  ];
+
+  function circleRectCollide(cx, cy, r, rect) {
+    const px = clamp(cx, rect.x, rect.x + rect.w);
+    const py = clamp(cy, rect.y, rect.y + rect.h);
+    const dx = cx - px, dy = cy - py;
+    return (dx*dx + dy*dy) <= r*r;
+  }
+
+  function resolveCircleRect(cx, cy, r, rect) {
+    // push the circle out along the smallest penetration direction (simple, robust enough)
+    const px = clamp(cx, rect.x, rect.x + rect.w);
+    const py = clamp(cy, rect.y, rect.y + rect.h);
+    let dx = cx - px, dy = cy - py;
+    const d = Math.hypot(dx, dy) || 1;
+    if (d >= r) return [cx, cy];
+    const push = (r - d) + 0.001;
+    dx /= d; dy /= d;
+    return [cx + dx*push, cy + dy*push];
+  }
+
+  // ---------- Entities ----------
+  function makePlayer(id, x, y, color) {
+    return {
+      id,
+      x, y,
+      vx: 0, vy: 0,
+      color,
+      hp: maxHP,
+      aimX: 1, aimY: 0,     // last movement direction
+      lastShot: 0,
+      alive: true,
+    };
+  }
+
+  let p1, p2, bullets, winnerText, gameOver;
+
+  function reset() {
+    p1 = makePlayer(1, W*0.22, H*0.55, "#4aa3ff");
+    p2 = makePlayer(2, W*0.78, H*0.45, "#ff4a6a");
+    bullets = [];
+    winnerText = "";
+    gameOver = false;
+    updateHUD();
+  }
+
+  function shoot(from, to) {
+    const [dx, dy] = norm(to.x - from.x, to.y - from.y);
+    const startX = from.x + dx*(playerRadius + 6);
+    const startY = from.y + dy*(playerRadius + 6);
+    bullets.push({
+      x: startX, y: startY,
+      vx: dx * bulletSpeed,
+      vy: dy * bulletSpeed,
+      owner: from.id,
+      life: 1.6, // seconds
+    });
+  }
+
+  function updateHUD() {
+    const p1Fill = document.getElementById("p1Fill");
+    const p2Fill = document.getElementById("p2Fill");
+    const p1HPText = document.getElementById("p1HPText");
+    const p2HPText = document.getElementById("p2HPText");
+
+    p1Fill.style.width = `${clamp(p1.hp,0,maxHP)}%`;
+    p2Fill.style.width = `${clamp(p2.hp,0,maxHP)}%`;
+    p1HPText.textContent = `HP ${Math.max(0, Math.round(p1.hp))}`;
+    p2HPText.textContent = `HP ${Math.max(0, Math.round(p2.hp))}`;
+  }
+
+  function handleMovement(player, dt, up, left, down, right) {
+    let mx = 0, my = 0;
+    if (keys.has(up)) my -= 1;
+    if (keys.has(down)) my += 1;
+    if (keys.has(left)) mx -= 1;
+    if (keys.has(right)) mx += 1;
+
+    if (mx !== 0 || my !== 0) {
+      const [nx, ny] = norm(mx, my);
+      player.vx = nx * playerSpeed;
+      player.vy = ny * playerSpeed;
+      player.aimX = nx; player.aimY = ny;
+    } else {
+      player.vx = 0; player.vy = 0;
+    }
+
+    player.x += player.vx * dt;
+    player.y += player.vy * dt;
+
+    // Arena bounds
+    player.x = clamp(player.x, arenaPad + playerRadius, W - arenaPad - playerRadius);
+    player.y = clamp(player.y, arenaPad + playerRadius, H - arenaPad - playerRadius);
+
+    // Obstacles collision
+    for (const r of obstacles) {
+      if (circleRectCollide(player.x, player.y, playerRadius, r)) {
+        [player.x, player.y] = resolveCircleRect(player.x, player.y, playerRadius, r);
+      }
+    }
+  }
+
+  function tryShoot(player, dt, shootKeys, target) {
+    if (gameOver || !player.alive) return;
+    const now = performance.now() / 1000;
+    const wants = shootKeys.some(k => keys.has(k));
+    if (!wants) return;
+    if ((now - player.lastShot) < fireCooldown) return;
+
+    player.lastShot = now;
+
+    // Aim: toward opponent (feels better) unless you want last-move aim; this keeps it simple PvP.
+    shoot(player, target);
+  }
+
+  function updateBullets(dt) {
+    for (const b of bullets) {
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.life -= dt;
+
+      // Hit obstacles: bullet dies
+      for (const r of obstacles) {
+        if (b.x >= r.x && b.x <= r.x + r.w && b.y >= r.y && b.y <= r.y + r.h) {
+          b.life = 0;
+          break;
+        }
+      }
+
+      // Out of bounds: bullet dies
+      if (b.x < -20 || b.x > W + 20 || b.y < -20 || b.y > H + 20) b.life = 0;
+
+      // Hit players
+      const target = (b.owner === 1) ? p2 : p1;
+      if (target.alive) {
+        const d = len(b.x - target.x, b.y - target.y);
+        if (d <= bulletRadius + playerRadius) {
+          b.life = 0;
+          target.hp -= bulletDamage;
+          if (target.hp <= 0 && !gameOver) {
+            target.alive = false;
+            gameOver = true;
+            winnerText = (b.owner === 1) ? "Player 1 Wins" : "Player 2 Wins";
+          }
+          updateHUD();
+        }
+      }
+    }
+    bullets = bullets.filter(b => b.life > 0);
+  }
+
+  // ---------- Render ----------
+  function draw() {
+    // Background
+    ctx.clearRect(0, 0, W, H);
+
+    // Arena border
+    ctx.save();
+    ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(arenaPad, arenaPad, W - arenaPad*2, H - arenaPad*2);
+    ctx.restore();
+
+    // Obstacles
+    for (const r of obstacles) {
+      ctx.fillStyle = "rgba(255,255,255,0.10)";
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.strokeStyle = "rgba(255,255,255,0.14)";
+      ctx.strokeRect(r.x, r.y, r.w, r.h);
+    }
+
+    // Bullets
+    for (const b of bullets) {
+      ctx.beginPath();
+      ctx.fillStyle = (b.owner === 1) ? "#7cc2ff" : "#ff7c94";
+      ctx.arc(b.x, b.y, bulletRadius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Players
+    function drawPlayer(p) {
+      ctx.beginPath();
+      ctx.fillStyle = p.color;
+      ctx.globalAlpha = p.alive ? 1 : 0.35;
+      ctx.arc(p.x, p.y, playerRadius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+
+      // Direction indicator
+      const ax = p.x + p.aimX * (playerRadius + 8);
+      const ay = p.y + p.aimY * (playerRadius + 8);
+      ctx.beginPath();
+      ctx.strokeStyle = "rgba(255,255,255,0.55)";
+      ctx.lineWidth = 2;
+      ctx.moveTo(p.x, p.y);
+      ctx.lineTo(ax, ay);
+      ctx.stroke();
+    }
+    drawPlayer(p1);
+    drawPlayer(p2);
+
+    // Game over overlay
+    if (gameOver) {
+      ctx.save();
+      ctx.fillStyle = "rgba(0,0,0,0.55)";
+      ctx.fillRect(0, 0, W, H);
+
+      ctx.fillStyle = "rgba(255,255,255,0.92)";
+      ctx.font = "700 44px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+      ctx.textAlign = "center";
+      ctx.fillText(winnerText, W/2, H/2 - 10);
+
+      ctx.font = "500 16px system-ui, -apple-system, Segoe UI, Roboto, Arial";
+      ctx.fillStyle = "rgba(255,255,255,0.75)";
+      ctx.fillText("Press R to restart", W/2, H/2 + 26);
+      ctx.restore();
+    }
+  }
+
+  // ---------- Loop ----------
+  let last = performance.now();
+  function loop(t) {
+    const dt = Math.min(0.033, (t - last) / 1000);
+    last = t;
+
+    if (keys.has("r") || keys.has("R")) reset();
+
+    if (!gameOver) {
+      handleMovement(p1, dt, "w","a","s","d");
+      handleMovement(p2, dt, "ArrowUp","ArrowLeft","ArrowDown","ArrowRight");
+
+      tryShoot(p1, dt, ["f","F"], p2);
+      tryShoot(p2, dt, ["/","Enter"], p1);
+
+      updateBullets(dt);
+      updateHUD();
+    }
+
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
